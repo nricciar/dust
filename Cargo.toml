@@ -1,0 +1,40 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/dust-sim",
+    "crates/dust-rl",
+    "crates/dust-train",
+    "crates/dust-gpu-train",
+    "crates/dust-client",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+glam = { version = "0.29", features = ["serde"] }
+rapier3d = "0.23"
+noise = "0.9"
+rand = "0.8"
+rayon = "1.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wgpu = "24"
+winit = "0.30"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package.rapier3d]
+opt-level = 3
+
+[profile.dev.package.dust-rl]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

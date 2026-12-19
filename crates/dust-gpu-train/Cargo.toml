@@ -1,0 +1,14 @@
+[package]
+name = "dust-gpu-train"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+dust-sim = { path = "../dust-sim" }
+dust-rl = { path = "../dust-rl" }
+glam.workspace = true
+rand.workspace = true
+rayon.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
+bytemuck.workspace = true

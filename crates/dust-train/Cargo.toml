@@ -1,0 +1,11 @@
+[package]
+name = "dust-train"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+dust-sim = { path = "../dust-sim" }
+dust-rl = { path = "../dust-rl" }
+rand.workspace = true
+rayon.workspace = true
+glam.workspace = true

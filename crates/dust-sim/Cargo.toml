@@ -1,0 +1,11 @@
+[package]
+name = "dust-sim"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+glam.workspace = true
+rapier3d.workspace = true
+noise.workspace = true
+rand.workspace = true
+serde.workspace = true
