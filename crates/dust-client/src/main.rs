@@ -8,7 +8,8 @@ use std::time::Instant;
 
 use dust_rl::PolicyCheckpoint;
 use dust_sim::{
-    HOUND_ACT_DIM, HOUND_ACTION_REPEAT, HOUND_OBS_DIM, PlayerInput, SIM_DT, SimWorld, WorldConfig,
+    AgentBody, HOUND_ACT_DIM, HOUND_ACTION_REPEAT, HOUND_OBS_DIM, PlayerInput, SIM_DT, SimWorld,
+    TACTICS_ACT_DIM, TACTICS_OBS_DIM, WorldConfig,
 };
 use glam::Vec3;
 use rand::rngs::StdRng;
@@ -23,7 +24,10 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 use crate::hud::AiControlMode;
 use crate::render::Renderer;
 
-const DEFAULT_MODEL_PATH: &str = "models/hound_latest.json";
+const DEFAULT_LOCO_PATH: &str = "models/hound_loco.json";
+const FALLBACK_LOCO_PATH: &str = "models/hound_latest.json";
+const DEFAULT_TACTICS_PATH: &str = "models/hound_tactics.json";
+const TACTICS_REPEAT: u64 = 15; // 4 Hz tactical brain over 60 Hz simulation
 
 struct DustApp {
     window: Option<Arc<Window>>,
@@ -33,6 +37,8 @@ struct DustApp {
 
     policy: Option<PolicyCheckpoint>,
     model_path: PathBuf,
+    tactics_policy: Option<PolicyCheckpoint>,
+    tactics_path: PathBuf,
     ai_mode: AiControlMode,
     show_debug_rays: bool,
 
@@ -54,11 +60,12 @@ struct DustApp {
 }
 
 impl DustApp {
-    fn new(model_path: PathBuf, seed: u32) -> Self {
+    fn new(model_path: PathBuf, tactics_path: PathBuf, seed: u32) -> Self {
         let mut cfg = WorldConfig::default();
         cfg.seed = seed;
         let sim = SimWorld::new(cfg);
-        let policy = Self::try_load_policy(&model_path);
+        let policy = Self::try_load_loco(&model_path);
+        let tactics_policy = Self::try_load_tactics(&tactics_path);
 
         Self {
             window: None,
@@ -67,6 +74,8 @@ impl DustApp {
             world_seed: seed,
             policy,
             model_path,
+            tactics_policy,
+            tactics_path,
             ai_mode: AiControlMode::Trained,
             show_debug_rays: false,
             keys: HashSet::new(),
@@ -85,31 +94,66 @@ impl DustApp {
         }
     }
 
-    fn try_load_policy(path: &PathBuf) -> Option<PolicyCheckpoint> {
-        match PolicyCheckpoint::load(path) {
-            Ok(ckpt) => {
+    fn try_load_loco(path: &PathBuf) -> Option<PolicyCheckpoint> {
+        let candidates = if path == &PathBuf::from(DEFAULT_LOCO_PATH) {
+            vec![path.clone(), PathBuf::from(FALLBACK_LOCO_PATH)]
+        } else {
+            vec![path.clone()]
+        };
+
+        for p in candidates {
+            if let Ok(ckpt) = PolicyCheckpoint::load(&p) {
                 if ckpt.obs_dim != HOUND_OBS_DIM || ckpt.act_dim != HOUND_ACT_DIM {
                     eprintln!(
-                        "[dust-client] Checkpoint {} has obs_dim={} (expected {}), skipping incompatible model.",
-                        path.display(),
+                        "[dust-client] Loco checkpoint {} has obs_dim={} (expected {}), skipping incompatible model.",
+                        p.display(),
                         ckpt.obs_dim,
                         HOUND_OBS_DIM
                     );
-                    return None;
+                    continue;
                 }
                 println!(
-                    "[dust-client] Loaded hound policy {} (iter={}, steps={}, stage={}, mean_ret={:.1})",
-                    path.display(),
+                    "[dust-client] Loaded Layer 1 locomotion policy {} (iter={}, steps={}, stage={}, mean_ret={:.1})",
+                    p.display(),
                     ckpt.iteration,
                     ckpt.total_steps,
                     ckpt.curriculum_stage,
                     ckpt.mean_return
                 );
+                return Some(ckpt);
+            }
+        }
+        println!(
+            "[dust-client] No {HOUND_OBS_DIM}-D locomotion model found at {} yet — running in Untrained/Flail mode. Train with `dust-gpu-train` and press F5 to hot-reload!",
+            path.display()
+        );
+        None
+    }
+
+    fn try_load_tactics(path: &PathBuf) -> Option<PolicyCheckpoint> {
+        match PolicyCheckpoint::load(path) {
+            Ok(ckpt) => {
+                if ckpt.obs_dim != TACTICS_OBS_DIM || ckpt.act_dim != TACTICS_ACT_DIM {
+                    eprintln!(
+                        "[dust-client] Tactics checkpoint {} has obs_dim={} (expected {}), using heuristic pack tactics.",
+                        path.display(),
+                        ckpt.obs_dim,
+                        TACTICS_OBS_DIM
+                    );
+                    return None;
+                }
+                println!(
+                    "[dust-client] Loaded Layer 2 pack tactics policy {} (iter={}, steps={}, stage={})",
+                    path.display(),
+                    ckpt.iteration,
+                    ckpt.total_steps,
+                    ckpt.curriculum_stage
+                );
                 Some(ckpt)
             }
             Err(_) => {
                 println!(
-                    "[dust-client] No trained model found at {} yet — running in Untrained/Flail mode. Run `dust-train` and press F5 to hot-reload!",
+                    "[dust-client] No pack tactics model at {} yet — using built-in heuristic pack tactics. Run `cargo run --release --bin tactics_train` and press F5!",
                     path.display()
                 );
                 None
@@ -160,12 +204,34 @@ impl DustApp {
                 )
             })
             .unwrap_or_default();
+        let tactics_label = if let Some(ref tp) = self.tactics_policy {
+            format!("RL(i{})", tp.iteration)
+        } else {
+            "Heuristic".to_string()
+        };
+        let mut mode_counts = [0usize; 4];
+        for (h, b) in self.sim.hounds.iter().zip(self.sim.brains.iter()) {
+            if !h.is_dead() {
+                let idx = match b.mode {
+                    dust_sim::BehaviorMode::Patrol { .. } => 0,
+                    dust_sim::BehaviorMode::Investigate { .. } => 1,
+                    dust_sim::BehaviorMode::Combat => 2,
+                    dust_sim::BehaviorMode::Search { .. } => 3,
+                };
+                mode_counts[idx] += 1;
+            }
+        }
         let title = format!(
-            "DUST | {:.0} FPS | Hounds: {} ({}) | AI: {} | Rays(F3):{} Reload(F5) Mode(F6) Spawn(G) Sever(K) Flip(F) World(N)",
+            "DUST | {:.0} FPS | Hounds: {} ({}) [P:{} I:{} C:{} S:{}] | Loco: {} | Tactics: {} | Rays(F3):{} Reload(F5) Pack(P) Spawn(G)",
             self.fps,
             self.sim.hounds.len(),
             lead_stats,
+            mode_counts[0],
+            mode_counts[1],
+            mode_counts[2],
+            mode_counts[3],
             ai_label,
+            tactics_label,
             rays
         );
         win.set_title(&title);
@@ -191,7 +257,23 @@ impl DustApp {
     }
 
     fn step_simulation(&mut self) {
-        // Query neural policies at the exact 30Hz control cadence used during training
+        // 1. Layer 2 Pack Tactics tick at 4 Hz (every 15 physics ticks)
+        if self.sim.tick % TACTICS_REPEAT == 0 {
+            if let Some(ref tactics_ckpt) = self.tactics_policy {
+                let tac_obs = self.sim.observe_tactics();
+                if !tac_obs.is_empty() {
+                    let tac_acts: Vec<(usize, Vec<f32>)> = tac_obs
+                        .iter()
+                        .map(|(idx, obs)| (*idx, tactics_ckpt.infer(obs)))
+                        .collect();
+                    self.sim.apply_tactics_actions(&tac_acts);
+                }
+            } else {
+                self.sim.apply_heuristic_tactics();
+            }
+        }
+
+        // 2. Layer 1 Locomotion policy tick at 20 Hz (every 3 physics ticks)
         if self.sim.tick % (HOUND_ACTION_REPEAT as u64) == 0
             || self.cached_actions.len() != self.sim.hounds.len()
         {
@@ -265,11 +347,13 @@ impl ApplicationHandler for DustApp {
         println!("  Mouse / LMB / RMB / R: Look / Fire Assault Rifle / ADS / Reload");
         println!("  F3                   : Toggle 3D AI Vision Overlay (Raycast Feelers)");
         println!(
-            "  F5                   : Hot-reload trained policy ({})",
-            self.model_path.display()
+            "  F5                   : Hot-reload Loco ({}) & Tactics ({})",
+            self.model_path.display(),
+            self.tactics_path.display()
         );
         println!("  F6                   : Cycle AI mode (Trained -> Random Flail -> Frozen)");
-        println!("  G                    : Spawn an hound where you are aiming");
+        println!("  G                    : Spawn a solo Hound where you are aiming");
+        println!("  P                    : Spawn a 3-Hound Patrol Pack at your crosshair");
         println!("  K                    : Sever a leg on nearest Hound (test 3-leg hobble)");
         println!("  F                    : Flip/launch nearest Hound onto its back (test kip-up!)");
         println!("  N                    : Regenerate procedural world (new seed)");
@@ -338,7 +422,8 @@ impl ApplicationHandler for DustApp {
                                 self.update_title();
                             }
                             KeyCode::F5 => {
-                                self.policy = Self::try_load_policy(&self.model_path);
+                                self.policy = Self::try_load_loco(&self.model_path);
+                                self.tactics_policy = Self::try_load_tactics(&self.tactics_path);
                                 self.ai_mode = AiControlMode::Trained;
                                 self.update_title();
                             }
@@ -366,6 +451,25 @@ impl ApplicationHandler for DustApp {
                                     }
                                     Err(reason) => {
                                         println!("[dust-client] Cannot spawn Hound: {reason}");
+                                    }
+                                }
+                            }
+                            KeyCode::KeyP => {
+                                self.sim.player.yaw = self.yaw;
+                                self.sim.player.pitch = self.pitch;
+                                match self.sim.spawn_hound_pack_at_aim(3) {
+                                    Ok(pos) => {
+                                        println!(
+                                            "[dust-client] Spawned 3-Hound Patrol Pack at ({:.1}, {:.1}, {:.1})! Total active: {}",
+                                            pos.x,
+                                            pos.y,
+                                            pos.z,
+                                            self.sim.hounds.len()
+                                        );
+                                        self.update_title();
+                                    }
+                                    Err(reason) => {
+                                        println!("[dust-client] Cannot spawn Pack: {reason}");
                                     }
                                 }
                             }
@@ -446,15 +550,21 @@ impl ApplicationHandler for DustApp {
 }
 
 fn main() {
-    let mut model_path = PathBuf::from(DEFAULT_MODEL_PATH);
+    let mut model_path = PathBuf::from(DEFAULT_LOCO_PATH);
+    let mut tactics_path = PathBuf::from(DEFAULT_TACTICS_PATH);
     let mut seed = 1337u32;
 
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--model" => {
+            "--model" | "--loco" => {
                 if let Some(p) = it.next() {
                     model_path = PathBuf::from(p);
+                }
+            }
+            "--tactics" => {
+                if let Some(p) = it.next() {
+                    tactics_path = PathBuf::from(p);
                 }
             }
             "--seed" => {
@@ -468,6 +578,6 @@ fn main() {
 
     let event_loop = EventLoop::new().expect("failed to create event loop");
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = DustApp::new(model_path, seed);
+    let mut app = DustApp::new(model_path, tactics_path, seed);
     event_loop.run_app(&mut app).expect("event loop error");
 }

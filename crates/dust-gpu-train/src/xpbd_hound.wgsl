@@ -78,6 +78,7 @@ struct EnvMeta {
     flags: vec4<u32>,          // x = is_recovery, y = was_knocked_down, z = mid_sever_step, w = rng_state
     counts: vec4<u32>,         // x = ep_hits, y = ep_flips, z = leg_severed_mask, w = needs_reset
     seek_state: vec4<f32>,     // x = stuck_level, y = scan_turn_mem, z = prev_front_clear, w = prev_ground_y
+    cmd_state: vec4<f32>,      // x = desired_speed, y = stance_crouch, z = look_yaw_world (>900 = none), w = cmd_steps_left
 };
 
 struct ArenaHeader {
@@ -690,8 +691,21 @@ fn do_reset_env(env: u32) {
     }
 
     var orient_mode = sp.force_orient_mode;
+    var sev_mask = sp.force_sever_mask;
+    var mid_sever = 99999u;
+    if (sev_mask == 0u && sp.sever_leg_prob > 0.0 && rng_f32(&rng) < sp.sever_leg_prob) {
+        if (rng_f32(&rng) < 0.65) {
+            let l_idx = pcg_next(&rng) % 4u;
+            sev_mask = 1u << l_idx;
+        } else {
+            mid_sever = 25u + (pcg_next(&rng) % 110u);
+        }
+    }
+
     if (orient_mode == 0u) {
-        if (sp.random_orient_prob > 0.0 && rng_f32(&rng) < sp.random_orient_prob) {
+        // Explicit 3-leg knockdown/kip-up training: 45% of 3-leg spawns ALSO start flipped/knocked down!
+        let flip_prob = select(sp.random_orient_prob, max(sp.random_orient_prob, 0.45), sev_mask != 0u);
+        if (flip_prob > 0.0 && rng_f32(&rng) < flip_prob) {
             orient_mode = 2u + (pcg_next(&rng) % 4u); // 2=Back, 3=Side, 4=Tumble, 5=Faceplant
         } else {
             orient_mode = 1u; // Upright
@@ -789,18 +803,7 @@ fn do_reset_env(env: u32) {
         );
     }
 
-    // Leg severing battle-damage drills
-    var sev_mask = sp.force_sever_mask;
-    var mid_sever = 99999u;
-    if (sev_mask == 0u && sp.sever_leg_prob > 0.0 && rng_f32(&rng) < sp.sever_leg_prob) {
-        if (rng_f32(&rng) < 0.60) {
-            let l_idx = pcg_next(&rng) % 4u;
-            sev_mask = 1u << l_idx;
-        } else {
-            mid_sever = 25u + (pcg_next(&rng) % 110u);
-        }
-    }
-
+    // Leg integrity vector from `sev_mask` sampled above
     var leg_int = vec4<f32>(1.0, 1.0, 1.0, 1.0);
     for (var l = 0u; l < 4u; l = l + 1u) {
         if ((sev_mask & (1u << l)) != 0u) {
@@ -835,6 +838,7 @@ fn do_reset_env(env: u32) {
     emeta.flags = vec4<u32>(is_recovery, is_recovery, mid_sever, rng);
     emeta.counts = vec4<u32>(0u, 0u, sev_mask, 0u);
     emeta.seek_state = vec4<f32>(0.0, 0.0, 1.0, gy);
+    emeta.cmd_state = vec4<f32>(1.0, 0.0, 0.0, 250.0);
     metas[env] = emeta;
 }
 
@@ -1081,7 +1085,7 @@ fn step_xpbd_and_observe(@builtin(global_invocation_id) gid: vec3<u32>) {
         );
     }
 
-    // Mid-episode leg severing shock!
+    // Mid-episode leg severing shock (with realistic knockdown torque + self-righting flag!)
     let cur_step = u32(emeta.scalars_a.x);
     if (cur_step == emeta.flags.z && emeta.counts.z == 0u) {
         let l_idx = pcg_next(&rng) % 4u;
@@ -1089,8 +1093,12 @@ fn step_xpbd_and_observe(@builtin(global_invocation_id) gid: vec3<u32>) {
         emeta.leg_integrity[l_idx] = 0.0;
         let out_d = normalize(quat_rot(b[0].quat, leg_offset(l_idx)));
         b[1u + l_idx].vel_pad = vec4<f32>(b[1u + l_idx].vel_pad.xyz + out_d * 8.0 + vec3<f32>(0.0, 4.0, 0.0), 0.0);
-        b[0].vel_pad = vec4<f32>(b[0].vel_pad.xyz - out_d * 1.2 + vec3<f32>(0.0, 0.5, 0.0), 0.0);
+        b[0].vel_pad = vec4<f32>(b[0].vel_pad.xyz - out_d * 1.6 + vec3<f32>(0.0, 0.8, 0.0), 0.0);
+        let roll_s = select(-1.0, 1.0, (l_idx % 2u) == 0u);
+        let sever_torq = quat_rot(b[0].quat, vec3<f32>(0.0, 0.0, roll_s * 6.5));
+        b[0].angvel_pad = vec4<f32>(b[0].angvel_pad.xyz + apply_inv_i_world(b[0].quat, b[0].inv_i_pad.xyz, sever_torq), 0.0);
         emeta.recent_hit = vec4<f32>(quat_rot_inv(b[0].quat, out_d), 1.5);
+        emeta.flags.y = 1u;
     }
 
     // Random gunfire impulse poke
@@ -1321,7 +1329,7 @@ fn step_xpbd_and_observe(@builtin(global_invocation_id) gid: vec3<u32>) {
     let front_open_delta = obs_info.y;
     let fwd_step_h = obs_info.z;
 
-    // ---- Compute Exact Universal Fall-Recovery, Corner-Seeking & 3D Parkour Reward ----
+    // ---- Pure 85-D Apex Locomotion, 3-Leg Kip-Up Recovery, Corner-Seeking & 3D Parkour Reward ----
     let c_pos = b[0].pos_invm.xyz;
     let c_rot = b[0].quat;
     let c_vel = b[0].vel_pad.xyz;
@@ -1346,16 +1354,17 @@ fn step_xpbd_and_observe(@builtin(global_invocation_id) gid: vec3<u32>) {
     let delta_clr = clamp(clearance - emeta.target_pos.w, -0.25, 0.30);
     emeta.scalars_a.z = up_y;
     emeta.target_pos.w = clearance;
+    let intact_legs = (4u - u32(sev_mask != 0u));
+    let dmg_boost = select(1.0, 1.45, intact_legs < 4u);
     if (emeta.flags.y != 0u) {
-        r_self_right += 3.5 * delta_up + 2.0 * delta_clr + 0.35 * (up_y + 1.0);
-        if (up_y > 0.75 && clearance > 0.50) {
-            r_self_right += 14.0;
+        r_self_right += dmg_boost * (3.5 * delta_up + 2.2 * delta_clr + 0.38 * (up_y + 1.0));
+        if (up_y > 0.74 && clearance > 0.50) {
+            r_self_right += 16.0 * dmg_boost;
             emeta.flags.y = 0u;
             emeta.counts.y = emeta.counts.y + 1u;
         }
-    } else if (up_y < 0.60 || clearance < 0.48) {
-        // Universal fall recovery: if ANY Hound trips onto its face/side, violently scramble back up!
-        r_self_right += 2.8 * delta_up + 2.2 * delta_clr - 0.65;
+    } else if (up_y < 0.62 || clearance < 0.48) {
+        r_self_right += dmg_boost * (3.0 * delta_up + 2.4 * delta_clr - 0.70);
     }
 
     let to_t_xz = vec3<f32>(emeta.target_pos.x - c_pos.x, 0.0, emeta.target_pos.z - c_pos.z);
@@ -1370,13 +1379,16 @@ fn step_xpbd_and_observe(@builtin(global_invocation_id) gid: vec3<u32>) {
     let facing_dot = dot(fwd_xz, dir_t);
 
     let vel_xz = vec3<f32>(c_vel.x, 0.0, c_vel.z);
+    let horiz_spd = length(vel_xz);
     let vel_toward = dot(vel_xz, dir_t);
     let vel_lateral = abs(dot(vel_xz, side_t));
 
     let prev_dist = length(vec3<f32>(emeta.target_pos.x - prev_c_pos.x, 0.0, emeta.target_pos.z - prev_c_pos.z));
     let raw_delta_dist = prev_dist - dist;
 
-    // Feet air-time reward (only when flat & charging, never from waving front legs in a wheelie!)
+    let feet_down = emeta.foot_contacts.x + emeta.foot_contacts.y + emeta.foot_contacts.z + emeta.foot_contacts.w;
+
+    // Feet air-time reward
     var r_air = 0.0;
     for (var l = 0u; l < 4u; l = l + 1u) {
         if ((sev_mask & (1u << l)) != 0u) {
@@ -1395,10 +1407,6 @@ fn step_xpbd_and_observe(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    let intact_legs = (4u - u32(sev_mask != 0u)); // Boost reward on battle-damaged hounds
-    let dmg_boost = select(1.0, 1.35, intact_legs < 4u);
-
-    // Biological forward-vision corner/wall detection (ZERO 360 omniscience!)
     let stuck_lvl = emeta.seek_state.x;
     let wall_blocked = dist > 2.6 && (center_clear < 0.16 || stuck_lvl > 0.35);
     let vel_min = select(-2.5, -0.25, wall_blocked);
@@ -1410,12 +1418,10 @@ fn step_xpbd_and_observe(@builtin(global_invocation_id) gid: vec3<u32>) {
     let r_face = select(select(0.05 * facing_dot, 0.42 * facing_dot, upright), 0.0, wall_blocked);
     let r_crab = select(0.0, -0.03 * min(vel_lateral, 5.0), upright && !wall_blocked);
 
-    // Animal look-around & corner-escape seeking reward when facing a wall / trapped in a room:
     var r_seek = 0.0;
     if (wall_blocked && upright && emeta.flags.y == 0u) {
         let local_yaw_rate = abs(quat_rot_inv(c_rot, c_ang).y);
         let fwd_speed = dot(vel_xz, fwd_xz);
-        let horiz_spd = length(vel_xz);
         if (center_clear < 0.18) {
             r_seek += 0.45 * (min(local_yaw_rate, 2.5) / 2.5);
             r_seek += 0.75 * clamp(front_open_delta, -0.3, 0.5);
@@ -1427,9 +1433,6 @@ fn step_xpbd_and_observe(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    let feet_down = emeta.foot_contacts.x + emeta.foot_contacts.y + emeta.foot_contacts.z + emeta.foot_contacts.w;
-
-    // 3D Vertical Parkour & Ledge-Climb Reward (jumping onto boxes, overhangs & roofs!)
     let elev_need = emeta.target_pos.y - c_pos.y;
     var r_climb = 0.0;
     if (upright && elev_need > 0.40 && dist < 8.5) {
@@ -1442,8 +1445,6 @@ fn step_xpbd_and_observe(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // Flat-back predatory posture: Legged-Gym flat_orientation_l2 + asymmetric anti-wheelie killer!
-    // Turned OFF during flip recovery (flags.y != 0) so it never inhibits kip-up rolling.
     let flat_w = clamp((up_y - 0.65) / 0.35, 0.0, 1.0);
     let h_err = (clearance - 0.95) / 0.24;
     let r_height = select(0.0, 0.35 * flat_w * exp(-h_err * h_err), upright);
@@ -1463,7 +1464,6 @@ fn step_xpbd_and_observe(@builtin(global_invocation_id) gid: vec3<u32>) {
     let r_lazy = select(0.0, -0.25, upright && emeta.flags.y == 0u && !wall_blocked && dist > 3.5 && vel_toward < 0.45);
     let r_post = r_height + r_flat + r_over_height + r_hip_tuck + r_lazy;
 
-    // True 4-feet-airborne predator leap/vault (rewards roof-to-roof bounds & vertical climbs, NEVER wheelies!)
     let is_horiz_leap = dist > 2.0 && dist < 11.0 && vel_toward > 3.2;
     let is_vert_vault = (elev_need > 0.40 || fwd_step_h > 0.28) && c_vel.y > 1.5;
     var r_pounce = 0.0;

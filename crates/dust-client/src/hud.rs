@@ -228,5 +228,27 @@ pub fn build_hud_vertices(
     );
     push_quad(&mut verts, -0.945, 0.897, -0.915, 0.933, pill_col);
 
+    // 7. Pack Alert State Indicator Pill (Red = Combat, Orange = Search, Yellow = Investigate, Teal = Patrol)
+    if snap.alive_hounds > 0 {
+        let alert_col = if snap.mode_counts[2] > 0 {
+            [0.96, 0.18, 0.12, 0.94] // Combat
+        } else if snap.mode_counts[3] > 0 {
+            [0.98, 0.50, 0.10, 0.94] // Search
+        } else if snap.mode_counts[1] > 0 {
+            [0.98, 0.84, 0.16, 0.94] // Investigate
+        } else {
+            [0.18, 0.82, 0.86, 0.88] // Patrol
+        };
+        push_quad(
+            &mut verts,
+            -0.90,
+            0.89,
+            -0.86,
+            0.94,
+            [0.06, 0.07, 0.09, 0.75],
+        );
+        push_quad(&mut verts, -0.895, 0.897, -0.865, 0.933, alert_col);
+    }
+
     verts
 }

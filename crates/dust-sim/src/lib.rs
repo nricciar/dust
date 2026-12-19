@@ -1,4 +1,5 @@
 pub mod agents;
+pub mod ai;
 pub mod physics;
 pub mod player;
 pub mod sim;
@@ -9,6 +10,13 @@ pub use agents::hound::{
     HoundRig, SpawnOrientation, mirror_hound_act, mirror_hound_obs,
 };
 pub use agents::{AgentBody, DebugLine, PartShape, RenderPart};
+pub use ai::{
+    BehaviorMode, HoundBrain, LocomotionCommand, NoiseEvent, NoiseKind, PackAlert, PackEnvConfig,
+    PackEvalSummary, PackStepResult, PackTacticsEnv, PackmateView, PerceptionConfig,
+    TACTICS_ACT_DIM, TACTICS_MAX_PACKMATES, TACTICS_OBS_DIM, TacticalObsContext, TargetBelief,
+    Territory, build_tactics_obs, decode_tactics_action, heuristic_tactical_command,
+    mirror_tactics_act, mirror_tactics_obs,
+};
 pub use physics::{PhysicsWorld, SIM_DT};
 pub use player::{Player, PlayerInput};
 pub use sim::{SimSnapshot, SimWorld, TracerEffect};
@@ -279,5 +287,272 @@ mod tests {
             "should refuse spawning a second Hound on top of an existing one"
         );
         assert_eq!(sim.hounds.len(), before + 1);
+    }
+
+    #[test]
+    fn tactics_mirror_symmetry_is_exact_involution() {
+        let obs: Vec<f32> = (0..TACTICS_OBS_DIM)
+            .map(|i| (i as f32 * 0.43).sin())
+            .collect();
+        let mut obs_m = vec![0.0; TACTICS_OBS_DIM];
+        let mut obs_mm = vec![0.0; TACTICS_OBS_DIM];
+        mirror_tactics_obs(&obs, &mut obs_m);
+        mirror_tactics_obs(&obs_m, &mut obs_mm);
+        for i in 0..TACTICS_OBS_DIM {
+            assert!(
+                (obs[i] - obs_mm[i]).abs() < 1e-6,
+                "tactics obs mirror not involution at {i}"
+            );
+        }
+
+        let act: Vec<f32> = (0..TACTICS_ACT_DIM)
+            .map(|i| (i as f32 * 0.67).cos())
+            .collect();
+        let mut act_m = vec![0.0; TACTICS_ACT_DIM];
+        let mut act_mm = vec![0.0; TACTICS_ACT_DIM];
+        mirror_tactics_act(&act, &mut act_m);
+        mirror_tactics_act(&act_m, &mut act_mm);
+        for i in 0..TACTICS_ACT_DIM {
+            assert!(
+                (act[i] - act_mm[i]).abs() < 1e-6,
+                "tactics act mirror not involution at {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn perception_respects_fov_los_occlusion_hearing_and_pack_delay() {
+        use glam::Quat;
+        let mut physics = PhysicsWorld::new();
+        let mut world =
+            ProceduralWorld::generate(WorldConfig::training_patch(42, 0.0, 0, false), &mut physics);
+        let cfg = PerceptionConfig::default();
+
+        // 1. Hound at origin facing -Z (yaw=0): player behind at +Z (18m) -> NOT seen (outside FOV)
+        let (seen_behind, _) = TargetBelief::check_visual_los(
+            &physics,
+            Vec3::new(0.0, 1.0, 0.0),
+            Quat::IDENTITY,
+            Vec3::new(0.0, 1.0, 18.0),
+            &cfg,
+        );
+        assert!(
+            !seen_behind,
+            "player 18m directly behind should be outside FOV"
+        );
+
+        // 2. Player 18m directly ahead (-Z) in open ground -> SEEN!
+        let (seen_front, _) = TargetBelief::check_visual_los(
+            &physics,
+            Vec3::new(0.0, 1.0, 0.0),
+            Quat::IDENTITY,
+            Vec3::new(0.0, 1.0, -18.0),
+            &cfg,
+        );
+        assert!(
+            seen_front,
+            "player 18m directly ahead in clear ground should be seen"
+        );
+
+        // 3. Place solid concrete BuildingWall right between them -> LOS occluded!
+        world.structures.place_box(
+            &mut physics,
+            ChunkCoord { x: 0, z: 0 },
+            StructureKind::BuildingWall,
+            Vec3::new(0.0, 1.5, -9.0),
+            Quat::IDENTITY,
+            Vec3::new(4.0, 2.0, 0.3),
+            [0.5, 0.5, 0.5],
+            f32::INFINITY,
+        );
+        physics.update_query_pipeline();
+
+        let (seen_blocked, _) = TargetBelief::check_visual_los(
+            &physics,
+            Vec3::new(0.0, 1.0, 0.0),
+            Quat::IDENTITY,
+            Vec3::new(0.0, 1.0, -18.0),
+            &cfg,
+        );
+        assert!(!seen_blocked, "solid building wall must block visual LOS");
+
+        // 4. Gunfire noise within 60m raises suspicion & records last_heard_pos even behind wall
+        let mut belief = TargetBelief::default();
+        let noises = [NoiseEvent::gunfire(Vec3::new(0.0, 1.0, -18.0))];
+        belief.update(
+            &physics,
+            Vec3::new(0.0, 1.0, 0.0),
+            Quat::IDENTITY,
+            0.0,
+            Vec3::new(0.0, 1.0, -18.0),
+            Vec3::ZERO,
+            Vec3::Z,
+            &noises,
+            &cfg,
+            0.05,
+        );
+        assert!(
+            belief.last_heard_pos.is_some(),
+            "gunfire at 18m should be heard"
+        );
+        assert!(
+            belief.suspicion > 0.5,
+            "gunfire should significantly elevate suspicion"
+        );
+
+        // 5. Delayed pack alert triggers only after pack_comms_delay elapses
+        let mut mate_belief = TargetBelief::default();
+        mate_belief.enqueue_pack_alert(PackAlert {
+            delay_remaining: 0.35,
+            target_pos: Vec3::new(5.0, 1.0, -12.0),
+            target_vel: Vec3::ZERO,
+            target_aim: Vec3::Z,
+            confirmed_combat: true,
+        });
+        mate_belief.update(
+            &physics,
+            Vec3::new(10.0, 1.0, 0.0),
+            Quat::IDENTITY,
+            0.0,
+            Vec3::new(50.0, 1.0, 50.0),
+            Vec3::ZERO,
+            Vec3::Z,
+            &[],
+            &cfg,
+            0.15,
+        );
+        assert!(
+            mate_belief.suspicion < 1.0,
+            "pack alert should still be waiting out reaction delay"
+        );
+        mate_belief.update(
+            &physics,
+            Vec3::new(10.0, 1.0, 0.0),
+            Quat::IDENTITY,
+            0.0,
+            Vec3::new(50.0, 1.0, 50.0),
+            Vec3::ZERO,
+            Vec3::Z,
+            &[],
+            &cfg,
+            0.25,
+        );
+        assert_eq!(
+            mate_belief.suspicion, 1.0,
+            "pack alert should confirm combat after delay expires"
+        );
+    }
+
+    #[test]
+    fn territory_and_behavior_fsm_full_lifecycle() {
+        use rand::SeedableRng;
+        use rand::rngs::StdRng;
+
+        let mut physics = PhysicsWorld::new();
+        let world =
+            ProceduralWorld::generate(WorldConfig::training_patch(99, 0.0, 0, false), &mut physics);
+        let mut rng = StdRng::seed_from_u64(1234);
+
+        let center = Vec3::new(0.0, 0.0, 0.0);
+        let mut territory = Territory::zone(center, 18.0);
+        let mut pts = Vec::new();
+        for i in 0..8 {
+            let p = territory.next_patrol_point(center, &world, i as f32 * 5.0, &mut rng);
+            let d = Vec3::new(p.x - center.x, 0.0, p.z - center.z).length();
+            assert!(
+                d <= 18.5,
+                "patrol point must stay inside territory radius (got {d})"
+            );
+            pts.push(p);
+        }
+
+        let mut brain =
+            HoundBrain::new(1, 0, territory, Vec3::new(0.0, 1.0, 0.0), &world, &mut rng);
+        assert!(matches!(brain.mode, BehaviorMode::Patrol { .. }));
+
+        // Noise stimulus -> Patrol transitions to Investigate
+        brain.belief.last_heard_pos = Some(Vec3::new(6.0, 1.0, -6.0));
+        brain.belief.suspicion = 0.6;
+        brain.step_fsm(Vec3::new(0.0, 1.0, 0.0), &world, 0.05, &mut rng);
+        assert!(matches!(brain.mode, BehaviorMode::Investigate { .. }));
+
+        // Confirmed visual contact -> transitions to Combat
+        brain.belief.has_los = true;
+        brain.belief.suspicion = 1.0;
+        brain.belief.time_since_seen = 0.0;
+        brain.belief.last_seen_pos = Vec3::new(5.0, 1.0, -5.0);
+        brain.step_fsm(Vec3::new(0.0, 1.0, 0.0), &world, 0.05, &mut rng);
+        assert!(matches!(brain.mode, BehaviorMode::Combat));
+
+        // Lose LOS past grace period -> transitions to Search
+        brain.belief.has_los = false;
+        brain.belief.last_heard_pos = None;
+        brain.belief.time_since_seen = 3.0;
+        brain.belief.suspicion = 0.4;
+        brain.step_fsm(Vec3::new(0.0, 1.0, 0.0), &world, 0.05, &mut rng);
+        assert!(matches!(brain.mode, BehaviorMode::Search { .. }));
+
+        // Exhaust give-up timer -> returns cleanly to Patrol!
+        for _ in 0..360 {
+            brain.step_fsm(Vec3::new(0.0, 1.0, 0.0), &world, 0.05, &mut rng);
+        }
+        assert!(
+            matches!(brain.mode, BehaviorMode::Patrol { .. }),
+            "Hound should give up after search timeout and return to Patrol, got {:?}",
+            brain.mode
+        );
+    }
+
+    #[test]
+    fn pack_tactics_env_is_stable_across_pack_sizes() {
+        for pack_size in 1..=4 {
+            let cfg = PackEnvConfig::for_stage(pack_size, 2);
+            let mut env = PackTacticsEnv::new(42 + pack_size as u64, cfg);
+            let mut obs = env.reset(cfg);
+            assert_eq!(obs.len(), pack_size);
+            for _ in 0..160 {
+                let acts: Vec<Vec<f32>> = obs
+                    .iter()
+                    .map(|o| {
+                        assert_eq!(o.len(), TACTICS_OBS_DIM);
+                        assert!(
+                            o.iter().all(|v| v.is_finite()),
+                            "tactics obs must be finite"
+                        );
+                        let tx = o[6];
+                        let tz = o[8];
+                        let len = (tx * tx + tz * tz).sqrt().max(1e-4);
+                        vec![tx / len, tz / len, 0.8, -0.4, 0.1]
+                    })
+                    .collect();
+                let (next_obs, res) = env.step(&acts);
+                assert!(res.rewards.iter().all(|r| r.is_finite()));
+                obs = if res.episode_done {
+                    env.reset(cfg)
+                } else {
+                    next_obs
+                };
+            }
+        }
+    }
+
+    #[test]
+    fn command_conditioned_hound_env_regimes_are_finite() {
+        let mut env = HoundEnv::new(555, CurriculumParams::for_stage(1));
+        for spd in [0.0_f32, 0.42, 0.70, 1.0] {
+            env.set_fixed_command(spd);
+            let obs0 = env.reset_with_orientation(
+                CurriculumParams::for_stage(1),
+                SpawnOrientation::Upright,
+                None,
+            );
+            assert_eq!(obs0.len(), HOUND_OBS_DIM);
+            for _ in 0..30 {
+                let (o, res) = env.step(&[0.0; HOUND_ACT_DIM]);
+                assert_eq!(o.len(), HOUND_OBS_DIM);
+                assert!(o.iter().all(|v| v.is_finite()));
+                assert!(res.reward.is_finite());
+            }
+        }
     }
 }

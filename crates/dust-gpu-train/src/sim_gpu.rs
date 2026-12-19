@@ -9,7 +9,7 @@ use crate::arena::ArenaPoolData;
 
 pub const GPU_NUM_BODIES: usize = 9;
 pub const GPU_BODY_BYTES: usize = 80; // 5 x vec4<f32>
-pub const GPU_META_BYTES: usize = 256; // 16 x vec4 (includes biological seek_state!)
+pub const GPU_META_BYTES: usize = 272; // 17 x vec4 (includes seek_state + cmd_state!)
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]

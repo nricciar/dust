@@ -145,6 +145,7 @@ struct RapierEvalReport {
     vel_3leg: f32,
     flip_success_pct: f32,
     flip_avg_sec: f32,
+    flip3_success_pct: f32,
     corner_escape_pct: f32,
     climb_success_pct: f32,
 }
@@ -171,6 +172,7 @@ fn evaluate_in_rapier3d(ckpt: &PolicyCheckpoint) -> RapierEvalReport {
 
     let run_pursuit = |sever_leg: Option<usize>, seed: u64| -> (f32, u32) {
         let mut env = HoundEnv::new(seed, eval_cfg);
+        env.set_fixed_command(1.0);
         let mut obs = env.reset_with_orientation(eval_cfg, SpawnOrientation::Upright, sever_leg);
         let mut vel_sum = 0.0_f32;
         let mut hits = 0u32;
@@ -187,9 +189,10 @@ fn evaluate_in_rapier3d(ckpt: &PolicyCheckpoint) -> RapierEvalReport {
         (vel_sum / env.step_count.max(1) as f32, hits)
     };
 
-    let run_flip = |orient: SpawnOrientation, seed: u64| -> (bool, f32) {
+    let run_flip = |orient: SpawnOrientation, sever_leg: Option<usize>, seed: u64| -> (bool, f32) {
         let mut env = HoundEnv::new(seed, eval_cfg);
-        let mut obs = env.reset_with_orientation(eval_cfg, orient, None);
+        env.set_fixed_command(1.0);
+        let mut obs = env.reset_with_orientation(eval_cfg, orient, sever_leg);
         for step in 1..=140 {
             let act = ckpt.infer(&obs);
             let (next_obs, res) = env.step(&act);
@@ -339,7 +342,17 @@ fn evaluate_in_rapier3d(ckpt: &PolicyCheckpoint) -> RapierEvalReport {
     ];
     let res_flip: Vec<(bool, f32)> = flip_tests
         .par_iter()
-        .map(|&(o, s)| run_flip(o, s))
+        .map(|&(o, s)| run_flip(o, None, s))
+        .collect();
+    let flip3_tests = [
+        (SpawnOrientation::DroppedOnBack, 0usize, 9301u64),
+        (SpawnOrientation::DroppedOnSide, 1usize, 9302u64),
+        (SpawnOrientation::DroppedOnBack, 2usize, 9303u64),
+        (SpawnOrientation::DroppedOnSide, 3usize, 9304u64),
+    ];
+    let res_flip3: Vec<(bool, f32)> = flip3_tests
+        .par_iter()
+        .map(|&(o, leg, s)| run_flip(o, Some(leg), s))
         .collect();
     let res_corner: Vec<bool> = [-1.0_f32, 1.0_f32]
         .par_iter()
@@ -360,6 +373,8 @@ fn evaluate_in_rapier3d(ckpt: &PolicyCheckpoint) -> RapierEvalReport {
     } else {
         7.0
     };
+    let flip3_ok = res_flip3.iter().filter(|r| r.0).count();
+    let flip3_success_pct = (flip3_ok as f32 / flip3_tests.len() as f32) * 100.0;
     let corner_escape_pct =
         (res_corner.iter().filter(|&&ok| ok).count() as f32 / res_corner.len() as f32) * 100.0;
     let climb_success_pct =
@@ -371,6 +386,7 @@ fn evaluate_in_rapier3d(ckpt: &PolicyCheckpoint) -> RapierEvalReport {
         vel_3leg,
         flip_success_pct,
         flip_avg_sec,
+        flip3_success_pct,
         corner_escape_pct,
         climb_success_pct,
     }
@@ -395,6 +411,7 @@ fn run_diagnostics(path: &PathBuf) {
     let mut flat_vels = Vec::new();
     for s in [9001u64, 9002, 9003, 9004] {
         let mut env = HoundEnv::new(s, flat_cfg);
+        env.set_fixed_command(1.0);
         let mut obs = env.reset_with_orientation(flat_cfg, SpawnOrientation::Upright, None);
         let mut vsum = 0.0_f32;
         for _ in 0..200 {
@@ -417,22 +434,33 @@ fn run_diagnostics(path: &PathBuf) {
     // 2. Full Stage 2 Rapier3D eval
     let ev = evaluate_in_rapier3d(&ckpt);
     println!(
-        "  Rapier3D Stage-2 Full: 4-leg={:.2} m/s (hits={}) | 3-leg={:.2} m/s | flip-up={:.0}% ({:.1}s) | corner={:.0}% | climb={:.0}%",
+        "  Rapier3D Stage-2 Full: 4-leg={:.2} m/s (hits={}) | 3-leg={:.2} m/s | flip4={:.0}% ({:.1}s) | flip3={:.0}% | corner={:.0}% | climb={:.0}%",
         ev.vel_4leg,
         ev.catches_4leg,
         ev.vel_3leg,
         ev.flip_success_pct,
         ev.flip_avg_sec,
+        ev.flip3_success_pct,
         ev.corner_escape_pct,
-        ev.climb_success_pct
+        ev.climb_success_pct,
     );
 
-    // 3. Exact dust-client SimWorld playback (10 seconds = 600 ticks)
+    // 3. Exact dust-client SimWorld playback (10 seconds = 600 ticks, WITH 4 Hz Layer 2 tactics!)
+    let tactics_ckpt = PolicyCheckpoint::load("models/hound_tactics.json")
+        .ok()
+        .filter(|c| {
+            c.obs_dim == dust_sim::TACTICS_OBS_DIM && c.act_dim == dust_sim::TACTICS_ACT_DIM
+        });
     let mut sim = SimWorld::new(WorldConfig::default());
     let input = PlayerInput::default();
     let mut cached = vec![vec![0.0; HOUND_ACT_DIM]];
     println!(
-        "  SimWorld (exact dust-client startup, player at {:?}, hound at (0, _, -4)):",
+        "  SimWorld (exact dust-client startup, tactics={}, player at {:?}, hound at (0, _, -4)):",
+        if tactics_ckpt.is_some() {
+            "RL"
+        } else {
+            "Heuristic"
+        },
         sim.player.position
     );
     let mut last_obs = vec![0.0; HOUND_OBS_DIM];
@@ -440,6 +468,18 @@ fn run_diagnostics(path: &PathBuf) {
     let mut sunken_ticks = 0u32;
     let mut max_pitch_deg = 0.0_f32;
     for tick in 0..600 {
+        if tick % 15 == 0 {
+            if let Some(ref tc) = tactics_ckpt {
+                let tobs = sim.observe_tactics();
+                if !tobs.is_empty() {
+                    let tacts: Vec<(usize, Vec<f32>)> =
+                        tobs.iter().map(|(i, o)| (*i, tc.infer(o))).collect();
+                    sim.apply_tactics_actions(&tacts);
+                }
+            } else {
+                sim.apply_heuristic_tactics();
+            }
+        }
         if tick % HOUND_ACTION_REPEAT == 0 {
             let obs_all = sim.observe_hounds();
             last_obs = obs_all[0].clone();
@@ -470,9 +510,13 @@ fn run_diagnostics(path: &PathBuf) {
             let dist = pos.distance(sim.player.position);
             let spd = glam::Vec3::new(vel.x, 0.0, vel.z).length();
             let act_rms = (cached[0].iter().map(|a| a * a).sum::<f32>() / 12.0).sqrt();
+            let mode_lbl = sim.brains[0].mode.short_label();
+            let cmd_spd = sim.brains[0].current_cmd.desired_speed;
             println!(
-                "    t={:>4.2}s: pos=({:+.2},{:+.2},{:+.2}) clr={:.2}m pitch={:+.0}deg up_y={:+.2} spd={:.2}m/s dist={:.2}m foot_min={:+.2}m act_rms={:.2}",
+                "    t={:>4.2}s [{} cmd={:.2}]: pos=({:+.2},{:+.2},{:+.2}) clr={:.2}m pitch={:+.0}deg up_y={:+.2} spd={:.2}m/s dist={:.2}m act_rms={:.2}",
                 (tick + 1) as f32 / 60.0,
+                mode_lbl,
+                cmd_spd,
                 pos.x,
                 pos.y,
                 pos.z,
@@ -481,7 +525,6 @@ fn run_diagnostics(path: &PathBuf) {
                 up_y,
                 spd,
                 dist,
-                tick_min,
                 act_rms,
             );
         }
@@ -755,8 +798,9 @@ fn main() {
                 .sum::<f32>()
                 / ckpt.act_dim as f32;
             let score = ev.vel_4leg
-                + 0.75 * ev.vel_3leg
+                + 1.0 * ev.vel_3leg
                 + 1.6 * (ev.flip_success_pct / 100.0)
+                + 1.6 * (ev.flip3_success_pct / 100.0)
                 + 1.2 * (ev.corner_escape_pct / 100.0)
                 + 1.4 * (ev.climb_success_pct / 100.0)
                 + 0.25 * ev.catches_4leg as f32;
@@ -765,12 +809,13 @@ fn main() {
                 best_rapier_score = score;
             }
             println!(
-                "  [EVAL Rapier3D Transfer] 4-leg={:.2} m/s (hits={}) | 3-leg={:.2} m/s | flip={:.0}% ({:.1}s) | corner={:.0}% | climb={:.0}% | std={:.2}{}",
+                "  [EVAL Rapier3D Transfer] 4-leg={:.2} m/s (hits={}) | 3-leg={:.2} m/s | flip4={:.0}% ({:.1}s) | flip3={:.0}% | corner={:.0}% | climb={:.0}% | std={:.2}{}",
                 ev.vel_4leg,
                 ev.catches_4leg,
                 ev.vel_3leg,
                 ev.flip_success_pct,
                 ev.flip_avg_sec,
+                ev.flip3_success_pct,
                 ev.corner_escape_pct,
                 ev.climb_success_pct,
                 mean_std,
