@@ -10,8 +10,9 @@ use crate::physics::{
 };
 use crate::world::{ProceduralWorld, WorldConfig};
 
-/// 9 chassis + 24 joints + 12 prev_act + 4 contacts + 4 target + 7 low rays + 12 fwd heightmap + 4 leg_hp + 2 clock + 3 hit = 81
-pub const HOUND_OBS_DIM: usize = 81;
+/// 9 chassis + 24 joints + 12 prev_act + 4 contacts + 4 target + 7 low rays + 12 fwd heightmap
+/// + 4 leg_hp + 2 clock + 3 hit + 4 biological seek/climb proprioception = 85
+pub const HOUND_OBS_DIM: usize = 85;
 /// 4 legs x 3 Spot/Leaper DOFs (hip_roll + hip_pitch + knee_pitch) = 12 actuators on 9 rigid bodies!
 pub const HOUND_ACT_DIM: usize = 12;
 pub const HOUND_ACTION_REPEAT: usize = 3; // 20Hz neural control over 60Hz physics
@@ -155,6 +156,12 @@ pub fn mirror_hound_obs(obs: &[f32], out: &mut [f32]) {
     out[78] = -obs[78];
     out[79] = obs[79];
     out[80] = obs[80];
+
+    // 81..85: stuck_level, scan_turn_mem (yaw rate flips!), front_open_delta, target_elev_diff
+    out[81] = obs[81];
+    out[82] = -obs[82];
+    out[83] = obs[83];
+    out[84] = obs[84];
 }
 
 struct LegRig {
@@ -209,6 +216,10 @@ pub struct HoundRig {
     pub foot_air_time: [f32; 4],
     pub last_obstacle_rays: [(Vec3, Vec3, bool); 7],
     pub last_height_probes: [(Vec3, Vec3); 12],
+    pub stuck_level: f32,
+    pub scan_turn_mem: f32,
+    pub prev_front_clear: f32,
+    pub last_front_open_delta: f32,
     pub attack_cooldown: f32,
 }
 
@@ -390,6 +401,10 @@ impl HoundRig {
             foot_air_time: [0.0; 4],
             last_obstacle_rays: [(Vec3::ZERO, Vec3::ZERO, false); 7],
             last_height_probes: [(Vec3::ZERO, Vec3::ZERO); 12],
+            stuck_level: 0.0,
+            scan_turn_mem: 0.0,
+            prev_front_clear: 1.0,
+            last_front_open_delta: 0.0,
             attack_cooldown: 0.0,
         }
     }
@@ -700,6 +715,31 @@ impl AgentBody for HoundRig {
             self.recent_hit_local.x * aggro,
             self.recent_hit_local.y * aggro,
             self.recent_hit_local.z * aggro,
+        ]);
+
+        // 81..85: Biological animal seeking & 3D climb sense (pure forward vision + vestibular memory, NO 360 lidar!)
+        let center_clear = (obs[55] + obs[56] + obs[57]) / 3.0;
+        let front_open_delta = ((center_clear - self.prev_front_clear) * 3.5).clamp(-1.0, 1.0);
+        self.prev_front_clear = self.prev_front_clear * 0.75 + center_clear * 0.25;
+        self.last_front_open_delta = front_open_delta;
+
+        let horiz_spd = Vec3::new(c_linvel.x, 0.0, c_linvel.z).length();
+        let ctrl_dt = SIM_DT * HOUND_ACTION_REPEAT as f32;
+        if dist > 2.6 && (horiz_spd < 0.60 || center_clear < 0.16) {
+            self.stuck_level = (self.stuck_level + ctrl_dt / 1.4).min(1.0);
+        } else {
+            self.stuck_level = (self.stuck_level - ctrl_dt * 1.4).max(0.0);
+        }
+
+        let yaw_norm = (local_ang.y * 2.0).clamp(-1.0, 1.0); // (c_ang_local.y / 6.0) * 2.0 = / 3.0
+        self.scan_turn_mem = self.scan_turn_mem * 0.78 + yaw_norm * 0.22;
+
+        let target_elev_diff = ((target_pos.y - c_pos.y) / 4.0).clamp(-1.0, 1.0);
+        obs.extend_from_slice(&[
+            self.stuck_level,
+            self.scan_turn_mem,
+            front_open_delta,
+            target_elev_diff,
         ]);
 
         debug_assert_eq!(obs.len(), HOUND_OBS_DIM);
@@ -1107,6 +1147,7 @@ pub struct HoundEnv {
     was_knocked_down: bool,
     prev_up_y: f32,
     prev_clearance: f32,
+    prev_ground_y: f32,
     mid_ep_sever_step: Option<usize>,
     pub curriculum: CurriculumParams,
     rng: StdRng,
@@ -1147,6 +1188,7 @@ impl HoundEnv {
             was_knocked_down: false,
             prev_up_y: 1.0,
             prev_clearance: 0.90,
+            prev_ground_y: spawn_y - 1.15,
             mid_ep_sever_step: None,
             curriculum,
             rng,
@@ -1325,7 +1367,8 @@ impl HoundEnv {
 
         let (c_pos, c_rot, _, _) = self.hound.chassis_state(&self.physics);
         let init_up = (c_rot * Vec3::Y).y;
-        let init_clr = c_pos.y - self.hound.ground_height_under_chassis(&self.physics);
+        let init_ground = self.hound.ground_height_under_chassis(&self.physics);
+        let init_clr = c_pos.y - init_ground;
 
         self.step_count = 0;
         self.fallen_steps = 0;
@@ -1333,6 +1376,7 @@ impl HoundEnv {
         self.was_knocked_down = is_recovery;
         self.prev_up_y = init_up;
         self.prev_clearance = init_clr;
+        self.prev_ground_y = init_ground;
         self.episode_return = 0.0;
         self.episode_upright_steps = 0;
         self.episode_dist_closed = 0.0;
@@ -1408,11 +1452,13 @@ impl HoundEnv {
         }
 
         let obs = self.hound.observe(&self.physics, self.target_pos);
-        let (c_pos, c_rot, c_vel, _c_ang) = self.hound.chassis_state(&self.physics);
+        let (c_pos, c_rot, c_vel, c_ang) = self.hound.chassis_state(&self.physics);
 
         let lg = c_rot.inverse() * Vec3::NEG_Y;
         let up_y = -lg.y;
         let ground_y = self.hound.ground_height_under_chassis(&self.physics);
+        let delta_ground_y = ground_y - self.prev_ground_y;
+        self.prev_ground_y = ground_y;
         let clearance = c_pos.y - ground_y;
         let upright = up_y > 0.62 && clearance > 0.46;
 
@@ -1498,24 +1544,66 @@ impl HoundEnv {
         } else {
             1.0
         };
+
+        // Biological forward-vision corner/wall detection (ZERO 360 omniscience!)
+        let center_clear = (obs[55] + obs[56] + obs[57]) / 3.0;
+        let wall_blocked = dist > 2.6 && (center_clear < 0.16 || self.hound.stuck_level > 0.35);
+
+        let vel_min = if wall_blocked { -0.25 } else { -2.5 };
+        let prog_min = if wall_blocked { -0.08 } else { -0.5 };
         let r_vel = if upright {
-            1.15 * damaged_boost * vel_toward.clamp(-2.5, 10.0)
+            1.15 * damaged_boost * vel_toward.clamp(vel_min, 10.0)
         } else {
             0.15 * vel_toward.clamp(-1.5, 4.0)
         };
-        let r_progress = 4.0 * damaged_boost * delta_dist;
-        let r_facing = if upright {
+        let r_progress = 4.0 * damaged_boost * delta_dist.clamp(prog_min, 0.85);
+        let r_facing = if wall_blocked {
+            0.0 // Never pay the Hound for staring blankly into a corner wall!
+        } else if upright {
             0.42 * facing_dot
         } else {
             0.05 * facing_dot
         };
-        let r_anti_crab = if upright {
+        let r_anti_crab = if upright && !wall_blocked {
             -0.03 * vel_lateral.min(5.0)
         } else {
             0.0
         };
 
+        // Animal look-around & escape seeking reward when wedged in a room corner / facing a wall:
+        let mut r_seek = 0.0_f32;
+        if wall_blocked && upright && !self.was_knocked_down {
+            let local_yaw_rate = (c_rot.inverse() * c_ang).y.abs();
+            let fwd_speed = vel_xz.dot(fwd_xz);
+            let horiz_spd = vel_xz.length();
+            if center_clear < 0.18 {
+                // Actively reward scanning left/right and turning toward more open space!
+                r_seek += 0.45 * (local_yaw_rate.min(2.5) / 2.5);
+                r_seek += 0.75 * self.hound.last_front_open_delta.clamp(-0.3, 0.5);
+            } else if center_clear > 0.28 {
+                // Spotted an opening / doorway -> burst out through it!
+                r_seek += 0.55 * fwd_speed.clamp(0.0, 3.5);
+            }
+            if horiz_spd < 0.55 {
+                r_seek -= 0.75 * self.hound.stuck_level;
+            }
+        }
+
         let feet_down: f32 = self.hound.foot_contacts.iter().sum();
+
+        // 3D Vertical Parkour & Ledge-Climb Reward (only when target is elevated or a climbable ledge is ahead!)
+        let elev_need = self.target_pos.y - c_pos.y;
+        let fwd_step_h = obs[61].max(obs[64]).max(obs[67]); // center column of forward heightmap rows 0..2
+        let mut r_climb = 0.0_f32;
+        if upright && elev_need > 0.40 && dist < 8.5 {
+            r_climb += 2.6 * (c_pos.y - prev_c_pos.y).clamp(-0.15, 0.55);
+            if dist < 5.5 {
+                r_climb += 0.50 * c_vel.y.clamp(0.0, 6.0);
+            }
+            if feet_down >= 1.0 && delta_ground_y > 0.15 {
+                r_climb += 4.0 * delta_ground_y.clamp(0.0, 1.5);
+            }
+        }
 
         // Flat-back predatory posture: Legged-Gym flat_orientation_l2 + asymmetric anti-wheelie killer!
         let flat_w = ((up_y - 0.65) / 0.35).clamp(0.0, 1.0);
@@ -1530,7 +1618,12 @@ impl HoundEnv {
         } else {
             0.0
         };
-        let r_over_height = if upright && feet_down >= 1.0 && clearance > 1.32 {
+        let r_over_height = if upright
+            && feet_down >= 1.0
+            && clearance > 1.32
+            && elev_need <= 0.35
+            && fwd_step_h < 0.22
+        {
             -0.60 * (clearance - 1.32)
         } else {
             0.0
@@ -1543,22 +1636,27 @@ impl HoundEnv {
         } else {
             0.0
         };
-        let r_lazy = if upright && !self.was_knocked_down && dist > 3.5 && vel_toward < 0.45 {
+        let r_lazy = if upright
+            && !self.was_knocked_down
+            && !wall_blocked
+            && dist > 3.5
+            && vel_toward < 0.45
+        {
             -0.25
         } else {
             0.0
         };
         let r_posture = r_height + r_flat + r_over_height + r_hip_tuck + r_lazy;
 
-        // True horizontal 4-feet-airborne predator pounce (impossible to farm via hind-leg wheelies!)
-        let r_pounce = if dist > 2.0
-            && dist < 10.0
-            && up_y > 0.78
-            && lg.z.abs() < 0.40
-            && vel_toward > 3.5
-            && feet_down < 0.5
+        // True 4-feet-airborne predator leap/vault (rewards roof-to-roof bounds & vertical climbs, NEVER wheelies!)
+        let is_horiz_leap = dist > 2.0 && dist < 11.0 && vel_toward > 3.2;
+        let is_vert_vault = (elev_need > 0.40 || fwd_step_h > 0.28) && c_vel.y > 1.5;
+        let r_pounce = if feet_down < 0.5
+            && up_y > 0.72
+            && lg.z.abs() < 0.55
+            && (is_horiz_leap || is_vert_vault)
         {
-            0.40
+            0.45
         } else {
             0.0
         };
@@ -1575,13 +1673,15 @@ impl HoundEnv {
             + r_progress
             + r_facing
             + r_anti_crab
+            + r_seek
+            + r_climb
             + r_posture
             + r_air_time
             + r_pounce
             + r_smooth;
 
         let mut reached = 0u32;
-        if dist < 2.4 && (c_pos.y - self.target_pos.y).abs() < 2.2 && up_y > 0.2 {
+        if dist < 2.4 && (c_pos.y - self.target_pos.y).abs() < 1.05 && up_y > 0.2 {
             reward += 18.0;
             reached = 1;
             self.episode_targets_reached += 1;

@@ -9,7 +9,7 @@ use crate::arena::ArenaPoolData;
 
 pub const GPU_NUM_BODIES: usize = 9;
 pub const GPU_BODY_BYTES: usize = 80; // 5 x vec4<f32>
-pub const GPU_META_BYTES: usize = 240; // 15 x vec4
+pub const GPU_META_BYTES: usize = 256; // 16 x vec4 (includes biological seek_state!)
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -59,6 +59,7 @@ pub struct GpuHoundSim {
     arena_heights_buf: wgpu::Buffer,
     arena_boxes_buf: wgpu::Buffer,
     arena_landmarks_buf: wgpu::Buffer,
+    arena_spawns_buf: wgpu::Buffer,
     bg1_arenas: wgpu::BindGroup,
 }
 
@@ -120,7 +121,13 @@ impl GpuHoundSim {
             .device
             .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("xpbd-bg1-layout"),
-                entries: &[ro_storage(0), ro_storage(1), ro_storage(2), ro_storage(3)],
+                entries: &[
+                    ro_storage(0),
+                    ro_storage(1),
+                    ro_storage(2),
+                    ro_storage(3),
+                    ro_storage(4),
+                ],
             });
 
         let pipe_layout = ctx
@@ -181,6 +188,7 @@ impl GpuHoundSim {
             arena_heights_buf,
             arena_boxes_buf,
             arena_landmarks_buf,
+            arena_spawns_buf,
             bg1_arenas,
         ) = Self::upload_arena_pool(&ctx, &bg1_layout, arena_pool);
 
@@ -200,6 +208,7 @@ impl GpuHoundSim {
             arena_heights_buf,
             arena_boxes_buf,
             arena_landmarks_buf,
+            arena_spawns_buf,
             bg1_arenas,
         }
     }
@@ -209,6 +218,7 @@ impl GpuHoundSim {
         layout: &wgpu::BindGroupLayout,
         pool: &ArenaPoolData,
     ) -> (
+        wgpu::Buffer,
         wgpu::Buffer,
         wgpu::Buffer,
         wgpu::Buffer,
@@ -227,6 +237,7 @@ impl GpuHoundSim {
         let ht_buf = make_ro("arena-heights", bytemuck::cast_slice(&pool.heights));
         let b_buf = make_ro("arena-boxes", bytemuck::cast_slice(&pool.boxes));
         let l_buf = make_ro("arena-landmarks", bytemuck::cast_slice(&pool.landmarks));
+        let s_buf = make_ro("arena-spawns", bytemuck::cast_slice(&pool.spawns));
 
         let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("xpbd-bg1-arenas"),
@@ -248,17 +259,22 @@ impl GpuHoundSim {
                     binding: 3,
                     resource: l_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: s_buf.as_entire_binding(),
+                },
             ],
         });
-        (h_buf, ht_buf, b_buf, l_buf, bg)
+        (h_buf, ht_buf, b_buf, l_buf, s_buf, bg)
     }
 
     pub fn replace_arenas(&mut self, pool: &ArenaPoolData) {
-        let (h, ht, b, l, bg) = Self::upload_arena_pool(&self.ctx, &self.bg1_layout, pool);
+        let (h, ht, b, l, s, bg) = Self::upload_arena_pool(&self.ctx, &self.bg1_layout, pool);
         self.arena_headers_buf = h;
         self.arena_heights_buf = ht;
         self.arena_boxes_buf = b;
         self.arena_landmarks_buf = l;
+        self.arena_spawns_buf = s;
         self.bg1_arenas = bg;
     }
 

@@ -145,11 +145,19 @@ struct RapierEvalReport {
     vel_3leg: f32,
     flip_success_pct: f32,
     flip_avg_sec: f32,
+    corner_escape_pct: f32,
+    climb_success_pct: f32,
 }
 
 /// Sim-to-Sim live transfer evaluator: runs the GPU-trained policy directly inside
-/// the REAL `rapier3d` game physics engine (`dust_sim::HoundEnv`) across 4 seeds!
+/// the REAL `rapier3d` game physics engine (`dust_sim::HoundEnv` + dedicated Rapier3D corner/climb drills)!
 fn evaluate_in_rapier3d(ckpt: &PolicyCheckpoint) -> RapierEvalReport {
+    use dust_sim::{
+        AgentBody, ChunkCoord, HOUND_ACTION_REPEAT, HoundRig, PhysicsWorld, ProceduralWorld,
+        StructureKind, WorldConfig,
+    };
+    use glam::{Quat, Vec3};
+
     let eval_cfg = CurriculumParams {
         stage: 2,
         terrain_roughness: 0.75,
@@ -193,6 +201,129 @@ fn evaluate_in_rapier3d(ckpt: &PolicyCheckpoint) -> RapierEvalReport {
         (false, 7.0)
     };
 
+    // Real Rapier3D 3-walled room corner-escape test (Hound starts facing deep into corner!)
+    let run_corner = |corner_x: f32| -> bool {
+        let mut physics = PhysicsWorld::new();
+        let mut world = ProceduralWorld::generate(
+            WorldConfig::training_patch(701, 0.0, 0, false),
+            &mut physics,
+        );
+        let c = ChunkCoord { x: 0, z: 0 };
+        let col = [0.5, 0.5, 0.5];
+        let wh = 1.45;
+        world.structures.place_box(
+            &mut physics,
+            c,
+            StructureKind::BuildingWall,
+            Vec3::new(0.0, wh, 3.0),
+            Quat::IDENTITY,
+            Vec3::new(3.2, wh, 0.3),
+            col,
+            f32::INFINITY,
+        );
+        world.structures.place_box(
+            &mut physics,
+            c,
+            StructureKind::BuildingWall,
+            Vec3::new(-3.0, wh, 0.0),
+            Quat::IDENTITY,
+            Vec3::new(0.3, wh, 3.2),
+            col,
+            f32::INFINITY,
+        );
+        world.structures.place_box(
+            &mut physics,
+            c,
+            StructureKind::BuildingWall,
+            Vec3::new(3.0, wh, 0.0),
+            Quat::IDENTITY,
+            Vec3::new(0.3, wh, 3.2),
+            col,
+            f32::INFINITY,
+        );
+        world.structures.place_box(
+            &mut physics,
+            c,
+            StructureKind::BuildingWall,
+            Vec3::new(-2.15, wh, -3.0),
+            Quat::IDENTITY,
+            Vec3::new(1.05, wh, 0.3),
+            col,
+            f32::INFINITY,
+        );
+        world.structures.place_box(
+            &mut physics,
+            c,
+            StructureKind::BuildingWall,
+            Vec3::new(2.15, wh, -3.0),
+            Quat::IDENTITY,
+            Vec3::new(1.05, wh, 0.3),
+            col,
+            f32::INFINITY,
+        );
+        physics.update_query_pipeline();
+
+        // Face straight into the back corner (+Z, corner_x) while prey waits outside doorway (-Z)
+        let dir = Vec3::new(corner_x, 0.0, 1.0).normalize();
+        let yaw = (-dir.x).atan2(-dir.z);
+        let mut rig = HoundRig::spawn(&mut physics, Vec3::new(corner_x * 1.6, 1.22, 1.6), yaw);
+        let target = Vec3::new(0.0, 0.9, -7.5);
+        for _ in 0..200 {
+            let obs = rig.observe(&physics, target);
+            let act = ckpt.infer(&obs);
+            rig.apply_action(&mut physics, &act);
+            for _ in 0..HOUND_ACTION_REPEAT {
+                physics.step();
+            }
+            rig.advance_timers(0.05);
+            let pos = rig.chassis_pos(&physics);
+            if pos.z < -3.4 {
+                return true; // Escaped the corner and cleared the doorway!
+            }
+        }
+        false
+    };
+
+    // Real Rapier3D vertical pedestal jump/climb test (prey strictly on top of a tall pedestal!)
+    let run_climb = |ped_h: f32| -> bool {
+        let mut physics = PhysicsWorld::new();
+        let mut world = ProceduralWorld::generate(
+            WorldConfig::training_patch(702, 0.0, 0, false),
+            &mut physics,
+        );
+        let c = ChunkCoord { x: 0, z: 0 };
+        world.structures.place_box(
+            &mut physics,
+            c,
+            StructureKind::LedgeStep,
+            Vec3::new(0.0, ped_h * 0.5, -5.0),
+            Quat::IDENTITY,
+            Vec3::new(2.4, ped_h * 0.5, 2.4),
+            [0.5, 0.5, 0.5],
+            f32::INFINITY,
+        );
+        physics.update_query_pipeline();
+
+        let mut rig = HoundRig::spawn(&mut physics, Vec3::new(0.0, 1.22, 0.0), 0.0);
+        let target = Vec3::new(0.0, ped_h + 0.75, -5.0);
+        for _ in 0..160 {
+            let obs = rig.observe(&physics, target);
+            let act = ckpt.infer(&obs);
+            rig.apply_action(&mut physics, &act);
+            for _ in 0..HOUND_ACTION_REPEAT {
+                physics.step();
+            }
+            rig.advance_timers(0.05);
+            let (pos, rot, _, _) = rig.chassis_state(&physics);
+            let up_y = (rot * Vec3::Y).y;
+            let dist_xz = Vec3::new(pos.x - target.x, 0.0, pos.z - target.z).length();
+            if dist_xz < 2.4 && (pos.y - target.y).abs() < 1.05 && up_y > 0.3 {
+                return true;
+            }
+        }
+        false
+    };
+
     let seeds = [9001u64, 9002, 9003, 9004];
     let res4: Vec<(f32, u32)> = seeds.par_iter().map(|&s| run_pursuit(None, s)).collect();
     let res3: Vec<(f32, u32)> = seeds
@@ -210,6 +341,14 @@ fn evaluate_in_rapier3d(ckpt: &PolicyCheckpoint) -> RapierEvalReport {
         .par_iter()
         .map(|&(o, s)| run_flip(o, s))
         .collect();
+    let res_corner: Vec<bool> = [-1.0_f32, 1.0_f32]
+        .par_iter()
+        .map(|&cx| run_corner(cx))
+        .collect();
+    let res_climb: Vec<bool> = [0.95_f32, 1.30_f32]
+        .par_iter()
+        .map(|&h| run_climb(h))
+        .collect();
 
     let vel_4leg = res4.iter().map(|r| r.0).sum::<f32>() / seeds.len() as f32;
     let catches_4leg = res4.iter().map(|r| r.1).sum::<u32>();
@@ -221,6 +360,10 @@ fn evaluate_in_rapier3d(ckpt: &PolicyCheckpoint) -> RapierEvalReport {
     } else {
         7.0
     };
+    let corner_escape_pct =
+        (res_corner.iter().filter(|&&ok| ok).count() as f32 / res_corner.len() as f32) * 100.0;
+    let climb_success_pct =
+        (res_climb.iter().filter(|&&ok| ok).count() as f32 / res_climb.len() as f32) * 100.0;
 
     RapierEvalReport {
         vel_4leg,
@@ -228,6 +371,8 @@ fn evaluate_in_rapier3d(ckpt: &PolicyCheckpoint) -> RapierEvalReport {
         vel_3leg,
         flip_success_pct,
         flip_avg_sec,
+        corner_escape_pct,
+        climb_success_pct,
     }
 }
 
@@ -272,8 +417,14 @@ fn run_diagnostics(path: &PathBuf) {
     // 2. Full Stage 2 Rapier3D eval
     let ev = evaluate_in_rapier3d(&ckpt);
     println!(
-        "  Rapier3D Stage-2 Full: 4-leg={:.2} m/s (hits={}) | 3-leg={:.2} m/s | flip-up={:.0}% ({:.1}s)",
-        ev.vel_4leg, ev.catches_4leg, ev.vel_3leg, ev.flip_success_pct, ev.flip_avg_sec
+        "  Rapier3D Stage-2 Full: 4-leg={:.2} m/s (hits={}) | 3-leg={:.2} m/s | flip-up={:.0}% ({:.1}s) | corner={:.0}% | climb={:.0}%",
+        ev.vel_4leg,
+        ev.catches_4leg,
+        ev.vel_3leg,
+        ev.flip_success_pct,
+        ev.flip_avg_sec,
+        ev.corner_escape_pct,
+        ev.climb_success_pct
     );
 
     // 3. Exact dust-client SimWorld playback (10 seconds = 600 ticks)
@@ -606,18 +757,22 @@ fn main() {
             let score = ev.vel_4leg
                 + 0.75 * ev.vel_3leg
                 + 1.6 * (ev.flip_success_pct / 100.0)
+                + 1.2 * (ev.corner_escape_pct / 100.0)
+                + 1.4 * (ev.climb_success_pct / 100.0)
                 + 0.25 * ev.catches_4leg as f32;
             let is_best = score > best_rapier_score;
             if is_best {
                 best_rapier_score = score;
             }
             println!(
-                "  [EVAL Rapier3D Transfer] 4-leg={:.2} m/s (hits={}) | 3-leg={:.2} m/s | flip-up={:.0}% ({:.1}s) | std={:.2}{}",
+                "  [EVAL Rapier3D Transfer] 4-leg={:.2} m/s (hits={}) | 3-leg={:.2} m/s | flip={:.0}% ({:.1}s) | corner={:.0}% | climb={:.0}% | std={:.2}{}",
                 ev.vel_4leg,
                 ev.catches_4leg,
                 ev.vel_3leg,
                 ev.flip_success_pct,
                 ev.flip_avg_sec,
+                ev.corner_escape_pct,
+                ev.climb_success_pct,
                 mean_std,
                 if is_best { "  ★ NEW BEST" } else { "" }
             );
