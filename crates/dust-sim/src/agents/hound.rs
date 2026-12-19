@@ -3,7 +3,7 @@ use rand::rngs::StdRng;
 use rand::{Rng, RngCore, SeedableRng};
 use rapier3d::prelude::*;
 
-use crate::agents::{AgentBody, BulletHitOutcome, DebugLine, PartShape, RenderPart};
+use crate::agents::{AgentBody, BulletHitOutcome, DebugLine, HoundVfxState, PartShape, RenderPart};
 use crate::ai::{BehaviorMode, HoundBrain, LocomotionCommand};
 use crate::physics::{
     GROUP_AGENT, GROUP_PLAYER, GROUP_STRUCTURE, GROUP_TERRAIN, PhysicsWorld, SIM_DT,
@@ -833,6 +833,58 @@ impl HoundRig {
             }
         }
     }
+    /// Snapshot VFX telemetry for dynamic lighting (visor pool, firelight) and damage particles
+    /// (rising smoke, burning chassis flames, sparking severed sockets, footstep dust).
+    pub fn vfx_state(&self, physics: &PhysicsWorld) -> HoundVfxState {
+        let (c_pos, c_rot, c_vel, _) = self.chassis_state(physics);
+        let alive = !self.is_dead();
+        let charging = alive && (c_vel.length() > 2.5 || self.aggro_timer > 0.1);
+
+        let visor_color = if !alive {
+            [0.12, 0.04, 0.04]
+        } else if self.aggro_timer > 0.1 {
+            [1.0, 0.45, 0.15]
+        } else {
+            match self.behavior_mode_code {
+                1 => [0.18, 0.85, 0.88],
+                2 => [1.0, 0.86, 0.14],
+                3 => [1.0, 0.48, 0.06],
+                _ => [1.0, 0.16, 0.08],
+            }
+        };
+        let visor_intensity = if !alive {
+            0.0
+        } else if charging || self.behavior_mode_code == 0 {
+            1.65
+        } else {
+            0.95
+        };
+
+        let mut severed_sockets = [None; 4];
+        let mut grounded_feet = [None; 4];
+        for (i, leg) in self.legs.iter().enumerate() {
+            if leg.severed {
+                severed_sockets[i] = Some(c_pos + c_rot * leg.spec.offset);
+            } else if self.foot_contacts[i] > 0.5 {
+                let (s_pos, s_rot) = physics.body_pose(leg.shin_body);
+                let paw = s_pos + s_rot * Vec3::new(0.0, 0.0, -(LEG_SHIN_HALF + LEG_SHIN_RADIUS));
+                grounded_feet[i] = Some(paw);
+            }
+        }
+
+        HoundVfxState {
+            chassis_pos: c_pos,
+            chassis_vel: c_vel,
+            visor_pos: c_pos + c_rot * Vec3::new(0.0, 0.02, -0.58),
+            visor_dir: (c_rot * Vec3::NEG_Z).normalize_or_zero(),
+            visor_color,
+            visor_intensity,
+            hp_frac: (self.hp / self.max_hp).clamp(0.0, 1.0),
+            alive,
+            severed_sockets,
+            grounded_feet,
+        }
+    }
 }
 
 impl AgentBody for HoundRig {
@@ -989,13 +1041,17 @@ impl AgentBody for HoundRig {
         let (c_pos, c_rot, c_vel, _) = self.chassis_state(physics);
         let dead = self.is_dead();
         let charging = !dead && (c_vel.length() > 2.5 || self.aggro_timer > 0.1);
+        let dmg = 1.0 - (self.hp / self.max_hp).clamp(0.0, 1.0);
+        // Darken & roughen armor slightly as the Hound gets scorched/damaged
+        let scorch = (dmg * 0.42).clamp(0.0, 0.42);
 
         let base_col = if dead {
-            [0.15, 0.15, 0.16]
+            [0.12, 0.12, 0.13]
         } else if self.hit_flash > 0.1 {
             [0.98, 0.58, 0.25]
         } else {
-            [0.22, 0.24, 0.27]
+            let s = 1.0 - scorch;
+            [0.24 * s, 0.26 * s, 0.29 * s]
         };
         out.push(RenderPart {
             position: c_pos,
@@ -1003,6 +1059,8 @@ impl AgentBody for HoundRig {
             shape: PartShape::Box(Vec3::new(0.38, 0.17, 0.56)),
             color: base_col,
             emissive: self.hit_flash * 0.7,
+            metallic: if dead { 0.35 } else { 0.76 - scorch * 0.4 },
+            roughness: if dead { 0.72 } else { 0.34 + scorch * 0.45 },
         });
 
         // Rounded industrial amber dorsal spine
@@ -1011,11 +1069,14 @@ impl AgentBody for HoundRig {
             rotation: c_rot,
             shape: PartShape::CapsuleZ(0.36, 0.17),
             color: if dead {
-                [0.22, 0.18, 0.13]
+                [0.20, 0.16, 0.12]
             } else {
-                [0.82, 0.46, 0.12]
+                let s = 1.0 - scorch * 0.7;
+                [0.82 * s, 0.46 * s, 0.12 * s]
             },
             emissive: 0.0,
+            metallic: if dead { 0.30 } else { 0.58 },
+            roughness: if dead { 0.70 } else { 0.40 + scorch * 0.35 },
         });
 
         // Glowing scanner Visor (-Z front), color-coded by BehaviorMode for instant player readability!
@@ -1043,6 +1104,8 @@ impl AgentBody for HoundRig {
             } else {
                 1.4
             },
+            metallic: 0.15,
+            roughness: 0.14,
         });
 
         // Twin hound sensor "ears"
@@ -1052,8 +1115,10 @@ impl AgentBody for HoundRig {
                 position: c_pos + c_rot * Vec3::new(side * 0.25, 0.30, -0.34),
                 rotation: ear_rot,
                 shape: PartShape::Box(Vec3::new(0.042, 0.14, 0.055)),
-                color: [0.18, 0.19, 0.22],
+                color: [0.19, 0.20, 0.23],
                 emissive: 0.0,
+                metallic: 0.78,
+                roughness: 0.32,
             });
         }
 
@@ -1075,12 +1140,14 @@ impl AgentBody for HoundRig {
                 emissive: if dead {
                     0.0
                 } else if severed {
-                    0.90
+                    1.25
                 } else if leg.hit_flash > 0.1 {
                     0.9
                 } else {
                     0.22
                 },
+                metallic: 0.68,
+                roughness: 0.36,
             });
 
             let (f_pos, f_rot) = physics.body_pose(leg.femur_body);
@@ -1091,7 +1158,7 @@ impl AgentBody for HoundRig {
             } else if leg.hit_flash > 0.1 {
                 [0.98, 0.52, 0.20]
             } else {
-                [0.32, 0.34, 0.38]
+                [0.34, 0.36, 0.40]
             };
             out.push(RenderPart {
                 position: f_pos,
@@ -1099,6 +1166,8 @@ impl AgentBody for HoundRig {
                 shape: PartShape::CapsuleZ(LEG_FEMUR_HALF, LEG_FEMUR_RADIUS),
                 color: femur_col,
                 emissive: leg.hit_flash * 0.6,
+                metallic: 0.82,
+                roughness: 0.30,
             });
 
             let knee_pos = f_pos + f_rot * Vec3::new(0.0, 0.0, -LEG_FEMUR_HALF);
@@ -1112,6 +1181,8 @@ impl AgentBody for HoundRig {
                     [0.88, 0.38, 0.10]
                 },
                 emissive: if severed || dead { 0.0 } else { 0.25 },
+                metallic: 0.72,
+                roughness: 0.34,
             });
 
             out.push(RenderPart {
@@ -1121,9 +1192,11 @@ impl AgentBody for HoundRig {
                 color: if severed {
                     [0.15, 0.14, 0.14]
                 } else {
-                    [0.21, 0.22, 0.25]
+                    [0.22, 0.23, 0.26]
                 },
                 emissive: leg.hit_flash * 0.5,
+                metallic: 0.80,
+                roughness: 0.32,
             });
         }
     }

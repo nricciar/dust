@@ -1,9 +1,9 @@
-use glam::{Quat, Vec3};
+use glam::Vec3;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
 use crate::agents::hound::HoundRig;
-use crate::agents::{AgentBody, DebugLine, PartShape, RenderPart};
+use crate::agents::{AgentBody, DebugLine, HoundVfxState, PartShape, RenderPart};
 use crate::ai::{
     BehaviorMode, HoundBrain, NoiseEvent, PackAlert, PackmateView, TacticalObsContext, Territory,
     build_tactics_obs, decode_tactics_action, heuristic_tactical_command,
@@ -11,7 +11,7 @@ use crate::ai::{
 };
 use crate::physics::{PhysicsWorld, SIM_DT};
 use crate::player::{Player, PlayerInput};
-use crate::world::{ProceduralWorld, WorldConfig};
+use crate::world::{ProceduralWorld, StructureKind, WorldConfig};
 
 #[derive(Clone, Copy, Debug)]
 pub struct TracerEffect {
@@ -28,6 +28,14 @@ pub struct SparkEffect {
     pub vel: Vec3,
     pub color: [f32; 3],
     pub ttl: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ImpactVfxEvent {
+    pub pos: Vec3,
+    pub normal: Vec3,
+    pub hit_agent: bool,
+    pub severed_leg: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -54,6 +62,7 @@ pub struct SimSnapshot {
     pub parts: Vec<RenderPart>,
     pub tracers: Vec<TracerEffect>,
     pub sparks: Vec<SparkEffect>,
+    pub hound_vfx: Vec<HoundVfxState>,
     pub debug_lines: Vec<DebugLine>,
 }
 
@@ -68,6 +77,7 @@ pub struct SimWorld {
     pub pending_noises: Vec<NoiseEvent>,
     pub tracers: Vec<TracerEffect>,
     pub sparks: Vec<SparkEffect>,
+    pub impact_events: Vec<ImpactVfxEvent>,
     pub tick: u64,
     next_pack_id: u32,
     prev_player_grounded: bool,
@@ -93,6 +103,7 @@ impl SimWorld {
             pending_noises: Vec::new(),
             tracers: Vec::new(),
             sparks: Vec::new(),
+            impact_events: Vec::new(),
             tick: 0,
             next_pack_id: 1,
             prev_player_grounded: false,
@@ -103,6 +114,10 @@ impl SimWorld {
         // Spawn an initial Hound right downrange in clear view of the player!
         sim.spawn_hound_at(0.0, -4.0, std::f32::consts::PI);
         sim
+    }
+
+    pub fn drain_impact_events(&mut self) -> Vec<ImpactVfxEvent> {
+        std::mem::take(&mut self.impact_events)
     }
 
     pub fn spawn_hound_with_brain(
@@ -318,6 +333,12 @@ impl SimWorld {
         }
         let leg_idx = intact[self.rng.gen_range(0..intact.len())];
         if let Some(spos) = self.hounds[hi].sever_leg(&mut self.physics, leg_idx, Vec3::Y * 6.0) {
+            self.impact_events.push(ImpactVfxEvent {
+                pos: spos,
+                normal: Vec3::Y,
+                hit_agent: true,
+                severed_leg: true,
+            });
             for _ in 0..24 {
                 let dir = Vec3::new(
                     self.rng.gen_range(-1.0..1.0),
@@ -583,6 +604,12 @@ impl SimWorld {
 
             // Huge fiery spark shower when a Hound leg blows off!
             if let Some(spos) = severed_pos {
+                self.impact_events.push(ImpactVfxEvent {
+                    pos: spos,
+                    normal: shot.hit_normal.unwrap_or(Vec3::Y),
+                    hit_agent: true,
+                    severed_leg: true,
+                });
                 for _ in 0..24 {
                     let dir = Vec3::new(
                         self.rng.gen_range(-1.0..1.0),
@@ -607,8 +634,14 @@ impl SimWorld {
                 hit_agent,
             });
 
-            // Impact sparks
+            // Impact sparks & dust/smoke burst event
             if let Some(normal) = shot.hit_normal {
+                self.impact_events.push(ImpactVfxEvent {
+                    pos: shot.end + normal * 0.04,
+                    normal,
+                    hit_agent,
+                    severed_leg: false,
+                });
                 let count = if hit_agent { 10 } else { 5 };
                 for _ in 0..count {
                     let jitter = Vec3::new(
@@ -755,29 +788,37 @@ impl SimWorld {
 
         // World structures (boulders, brutalist monoliths, ruin walls, crates)
         for s in self.world.structures.structures.values() {
+            let (metallic, roughness) = match s.kind {
+                StructureKind::Boulder => (0.02, 0.88),
+                StructureKind::LedgeStep | StructureKind::Ramp => (0.04, 0.84),
+                StructureKind::RuinWall | StructureKind::BuildingWall => (0.05, 0.80),
+                StructureKind::BuildingFloor => {
+                    // Rusted corrugated roof is reddish-brown, concrete foundation is grey
+                    if s.color[0] > s.color[2] + 0.15 {
+                        (0.55, 0.56)
+                    } else {
+                        (0.04, 0.82)
+                    }
+                }
+                StructureKind::Monolith => (0.34, 0.56),
+                StructureKind::SupplyCrate => (0.52, 0.46),
+            };
             parts.push(RenderPart {
                 position: s.position,
                 rotation: s.rotation,
                 shape: PartShape::Box(s.half_extents),
                 color: s.color,
                 emissive: 0.0,
+                metallic,
+                roughness,
             });
         }
 
-        // Sparks as tiny glowing cubes
-        for sp in &self.sparks {
-            parts.push(RenderPart {
-                position: sp.pos,
-                rotation: Quat::IDENTITY,
-                shape: PartShape::Box(Vec3::splat(0.045)),
-                color: sp.color,
-                emissive: 1.5,
-            });
-        }
-
-        // hounds
+        // Hounds (parts + VFX emitters for visor lights, smoke, fire, and severed-socket sparks)
+        let mut hound_vfx = Vec::with_capacity(self.hounds.len());
         for hound in &self.hounds {
             hound.render_parts(&self.physics, &mut parts);
+            hound_vfx.push(hound.vfx_state(&self.physics));
         }
 
         let mut debug_lines = Vec::new();
@@ -840,6 +881,7 @@ impl SimWorld {
             parts,
             tracers: self.tracers.clone(),
             sparks: self.sparks.clone(),
+            hound_vfx,
             debug_lines,
         }
     }

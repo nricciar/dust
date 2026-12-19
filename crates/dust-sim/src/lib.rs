@@ -9,7 +9,7 @@ pub use agents::hound::{
     CurriculumParams, EnvStepResult, HOUND_ACT_DIM, HOUND_ACTION_REPEAT, HOUND_OBS_DIM, HoundEnv,
     HoundRig, SpawnOrientation, mirror_hound_act, mirror_hound_obs,
 };
-pub use agents::{AgentBody, DebugLine, PartShape, RenderPart};
+pub use agents::{AgentBody, DebugLine, HoundVfxState, PartShape, RenderPart};
 pub use ai::{
     BehaviorMode, HoundBrain, LocomotionCommand, NoiseEvent, NoiseKind, PackAlert, PackEnvConfig,
     PackEvalSummary, PackStepResult, PackTacticsEnv, PackmateView, PerceptionConfig,
@@ -19,7 +19,7 @@ pub use ai::{
 };
 pub use physics::{PhysicsWorld, SIM_DT};
 pub use player::{Player, PlayerInput};
-pub use sim::{SimSnapshot, SimWorld, TracerEffect};
+pub use sim::{ImpactVfxEvent, SimSnapshot, SimWorld, SparkEffect, TracerEffect};
 pub use world::{ChunkCoord, ProceduralWorld, StructureKind, TerrainSampler, WorldConfig};
 
 #[cfg(test)]

@@ -18,6 +18,22 @@ pub struct RenderPart {
     pub shape: PartShape,
     pub color: [f32; 3],
     pub emissive: f32,
+    pub metallic: f32,
+    pub roughness: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct HoundVfxState {
+    pub chassis_pos: Vec3,
+    pub chassis_vel: Vec3,
+    pub visor_pos: Vec3,
+    pub visor_dir: Vec3,
+    pub visor_color: [f32; 3],
+    pub visor_intensity: f32,
+    pub hp_frac: f32,
+    pub alive: bool,
+    pub severed_sockets: [Option<Vec3>; 4],
+    pub grounded_feet: [Option<Vec3>; 4],
 }
 
 #[derive(Clone, Copy, Debug)]

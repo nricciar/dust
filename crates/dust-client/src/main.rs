@@ -510,10 +510,18 @@ impl ApplicationHandler for DustApp {
                     steps += 1;
                 }
 
+                let impacts = self.sim.drain_impact_events();
                 let snap = self.sim.snapshot(self.show_debug_rays);
                 let has_policy = self.policy.is_some();
                 if let Some(ref mut r) = self.renderer {
-                    match r.render(&snap, self.ai_mode, has_policy) {
+                    match r.render(
+                        &snap,
+                        frame_dt,
+                        &impacts,
+                        &self.sim.world.sampler,
+                        self.ai_mode,
+                        has_policy,
+                    ) {
                         Ok(()) => {}
                         Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                             if let Some(ref win) = self.window {
